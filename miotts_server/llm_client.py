@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -61,6 +63,33 @@ class LLMClient:
         logger.debug("Sending chat request to %s", self._chat_url)
         return await self._post_with_retry(self._chat_url, payload)
 
+    async def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        temperature: float,
+        top_p: float,
+        max_tokens: int,
+        repetition_penalty: float,
+        presence_penalty: float,
+        frequency_penalty: float,
+    ) -> AsyncIterator[str]:
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "top_p": top_p,
+            "max_tokens": max_tokens,
+            "repeat_penalty": repetition_penalty,
+            "repetition_penalty": repetition_penalty,
+            "presence_penalty": presence_penalty,
+            "frequency_penalty": frequency_penalty,
+            "stream": True,
+        }
+        logger.debug("Sending streaming chat request to %s", self._chat_url)
+        async for chunk in self._post_stream_with_retry(self._chat_url, payload):
+            yield chunk
+
     async def _post_with_retry(self, url: str, payload: dict[str, Any]) -> str:
         last_exc: Exception | None = None
         for attempt in range(self._max_retries):
@@ -94,6 +123,67 @@ class LLMClient:
         if last_exc is not None:
             raise last_exc
         raise RuntimeError("All retry attempts failed.")
+
+    async def _post_stream_with_retry(
+        self, url: str, payload: dict[str, Any]
+    ) -> AsyncIterator[str]:
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries):
+            try:
+                async with self._client.stream(
+                    "POST",
+                    url,
+                    json=payload,
+                    headers=self._headers,
+                ) as response:
+                    if response.status_code in RETRYABLE_STATUS_CODES:
+                        logger.warning(
+                            "Retryable status %d on stream attempt %d/%d",
+                            response.status_code,
+                            attempt + 1,
+                            self._max_retries,
+                        )
+                        if attempt < self._max_retries - 1:
+                            await asyncio.sleep(self._retry_delay * (2**attempt))
+                            continue
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        event = line.strip()
+                        if not event:
+                            continue
+                        if event.startswith("data:"):
+                            event = event[5:].strip()
+                        if event == "[DONE]":
+                            return
+                        try:
+                            event_payload = json.loads(event)
+                        except json.JSONDecodeError:
+                            logger.debug("Skipping non-JSON stream event: %s", event[:120])
+                            continue
+                        delta = _extract_delta_content(event_payload)
+                        if delta:
+                            yield delta
+                    return
+            except httpx.TimeoutException as exc:
+                logger.warning(
+                    "Stream timeout on attempt %d/%d: %s", attempt + 1, self._max_retries, exc
+                )
+                last_exc = exc
+                if attempt < self._max_retries - 1:
+                    await asyncio.sleep(self._retry_delay * (2**attempt))
+            except httpx.ConnectError as exc:
+                logger.warning(
+                    "Stream connection error on attempt %d/%d: %s",
+                    attempt + 1,
+                    self._max_retries,
+                    exc,
+                )
+                last_exc = exc
+                if attempt < self._max_retries - 1:
+                    await asyncio.sleep(self._retry_delay * (2**attempt))
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("All streaming retry attempts failed.")
 
     async def resolve_model(self, model: str | None) -> str:
         if model:
@@ -181,3 +271,19 @@ def _flatten_content(content: Any) -> str:
                 parts.append(str(part))
         return "".join(parts)
     return str(content)
+
+
+def _extract_delta_content(payload: dict[str, Any]) -> str:
+    choices = payload.get("choices")
+    if not choices or not isinstance(choices, list):
+        return ""
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        return ""
+    if "delta" in choice and isinstance(choice["delta"], dict):
+        content = choice["delta"].get("content", "")
+    elif "message" in choice and isinstance(choice["message"], dict):
+        content = choice["message"].get("content", "")
+    else:
+        content = choice.get("text", "")
+    return _flatten_content(content)

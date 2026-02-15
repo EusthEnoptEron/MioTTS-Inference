@@ -17,12 +17,16 @@ class LLMParams(BaseModel):
 
 class OutputConfig(BaseModel):
     format: Literal["wav", "base64"] | None = None
+    stream: bool | None = Field(
+        default=None, description="When true, stream WAV audio chunks as they are generated."
+    )
 
 
 class ReferenceConfig(BaseModel):
-    type: Literal["base64", "preset"]
+    type: Literal["base64", "preset", "voice"]
     data: str | None = None
     preset_id: str | None = None
+    voice_id: str | None = None
 
 
 class BestOfNConfig(BaseModel):

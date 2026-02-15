@@ -1,0 +1,2 @@
+start cmd /C ..\llama.cpp\llama-server -hf Aratako/MioTTS-GGUF -hff MioTTS-0.4B-BF16.gguf -c 8192 --cont-batching --batch_size 8 --port 8000
+uv run run_server.py --llm-base-url http://localhost:8000/v1

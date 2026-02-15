@@ -45,6 +45,7 @@ class ServerConfig:
     device: str
     max_text_length: int
     presets_dir: Path
+    voices_dir: Path
     max_reference_mb: int
     max_reference_seconds: float
     best_of_n_enabled: bool
@@ -93,6 +94,8 @@ def get_config() -> ServerConfig:
         default_asr_compute_type = "float16" if asr_device.startswith("cuda") else "int8"
         presets_dir = Path(os.getenv("MIOTTS_PRESETS_DIR", "presets"))
         presets_dir = presets_dir.expanduser().resolve()
+        voices_dir = Path(os.getenv("MIOTTS_VOICES_DIR", "voices"))
+        voices_dir = voices_dir.expanduser().resolve()
         _config = ServerConfig(
             llm_base_url=os.getenv("MIOTTS_LLM_BASE_URL", "http://localhost:8000/v1"),
             llm_api_key=os.getenv("MIOTTS_LLM_API_KEY"),
@@ -102,6 +105,7 @@ def get_config() -> ServerConfig:
             device=device,
             max_text_length=_env_int("MIOTTS_MAX_TEXT_LENGTH", 300),
             presets_dir=presets_dir,
+            voices_dir=voices_dir,
             max_reference_mb=_env_int("MIOTTS_MAX_REFERENCE_MB", 20),
             max_reference_seconds=20.0,
             best_of_n_enabled=_env_bool("MIOTTS_BEST_OF_N_ENABLED", False),

@@ -68,6 +68,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default=_env("MIOTTS_DEVICE"))
 
     parser.add_argument("--presets-dir", default=_env("MIOTTS_PRESETS_DIR", "presets"))
+    parser.add_argument("--voices-dir", default=_env("MIOTTS_VOICES_DIR", "voices"))
 
     parser.add_argument(
         "--max-text-length", type=int, default=_env_int("MIOTTS_MAX_TEXT_LENGTH", 300)
@@ -123,6 +124,7 @@ def main() -> None:
     if args.device:
         _set_env_if("MIOTTS_DEVICE", args.device)
     _set_env_if("MIOTTS_PRESETS_DIR", args.presets_dir)
+    _set_env_if("MIOTTS_VOICES_DIR", args.voices_dir)
     _set_env_if("MIOTTS_MAX_TEXT_LENGTH", str(args.max_text_length))
     _set_env_if("MIOTTS_MAX_REFERENCE_MB", str(args.max_reference_mb))
     if args.allowed_audio_exts:

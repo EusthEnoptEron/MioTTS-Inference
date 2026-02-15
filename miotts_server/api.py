@@ -4,18 +4,21 @@ import asyncio
 import base64
 import io
 import logging
+import struct
 import time
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from .asr import ASRConfig, ASRService
-from .audio import load_reference_audio_bytes, write_wav_bytes
+from .audio import load_reference_audio_bytes, load_reference_audio_path, write_wav_bytes
 from .best_of_n import BestOfNCandidate, detect_language, score_candidates
 from .codec import MioCodecService
 from .config import get_audio_config, get_config, get_llm_defaults
@@ -30,7 +33,7 @@ from .schemas import (
     TTSTimings,
 )
 from .text import normalize_text
-from .token_parser import parse_speech_tokens
+from .token_parser import TOKEN_PATTERN, parse_speech_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +94,77 @@ async def list_presets() -> dict[str, Any]:
 @app.post("/v1/tts")
 async def tts_json(request: TTSRequest):
     output_format = _resolve_output_format(request.output, default_format="base64")
-    result = await _run_tts(request, output_format)
+    stream_output = _resolve_stream_output(request.output)
+    result = await _run_tts(request, output_format, stream_output=stream_output)
     return result
+
+
+@app.get("/v1/tts")
+async def tts_get(
+    text: str = Query(...),
+    reference_preset_id: str | None = Query(None),
+    reference_voice_id: str | None = Query(None),
+    model: str | None = Query(None),
+    temperature: float | None = Query(None),
+    top_p: float | None = Query(None),
+    max_tokens: int | None = Query(None),
+    repetition_penalty: float | None = Query(None),
+    presence_penalty: float | None = Query(None),
+    frequency_penalty: float | None = Query(None),
+    output_format: str | None = Query(None),
+    stream: bool | None = Query(None),
+    best_of_n_enabled: bool | None = Query(None),
+    best_of_n_n: int | None = Query(None),
+    best_of_n_language: str | None = Query(None),
+):
+    if bool(reference_preset_id) == bool(reference_voice_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide exactly one of reference_preset_id or reference_voice_id.",
+        )
+
+    try:
+        best_of_n = None
+        if any(
+            value is not None
+            for value in (
+                best_of_n_enabled,
+                best_of_n_n,
+                best_of_n_language,
+            )
+        ):
+            best_of_n = BestOfNConfig(
+                enabled=best_of_n_enabled,
+                n=best_of_n_n,
+                language=best_of_n_language,
+            )
+
+        reference = (
+            ReferenceConfig(type="preset", preset_id=reference_preset_id)
+            if reference_preset_id
+            else ReferenceConfig(type="voice", voice_id=reference_voice_id)
+        )
+        request = TTSRequest(
+            text=text,
+            reference=reference,
+            llm=LLMParams(
+                model=model,
+                temperature=temperature,
+                top_p=top_p,
+                max_tokens=max_tokens,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
+            ),
+            output=OutputConfig(format=output_format, stream=stream),
+            best_of_n=best_of_n,
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+    resolved_format = _resolve_output_format(request.output, default_format="wav")
+    stream_output = _resolve_stream_output(request.output)
+    return await _run_tts(request, resolved_format, stream_output=stream_output)
 
 
 @app.post("/v1/tts/file")
@@ -100,6 +172,7 @@ async def tts_file(
     text: str = Form(...),
     reference_audio: UploadFile | None = File(None),
     reference_preset_id: str | None = Form(None),
+    reference_voice_id: str | None = Form(None),
     model: str | None = Form(None),
     temperature: float | None = Form(None),
     top_p: float | None = Form(None),
@@ -108,10 +181,25 @@ async def tts_file(
     presence_penalty: float | None = Form(None),
     frequency_penalty: float | None = Form(None),
     output_format: str | None = Form(None),
+    stream: bool | None = Form(None),
     best_of_n_enabled: bool | None = Form(None),
     best_of_n_n: int | None = Form(None),
     best_of_n_language: str | None = Form(None),
 ):
+    reference_input_count = (
+        int(reference_audio is not None)
+        + int(bool(reference_preset_id))
+        + int(bool(reference_voice_id))
+    )
+    if reference_input_count != 1:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Provide exactly one reference source: reference_audio, "
+                "reference_preset_id, or reference_voice_id."
+            ),
+        )
+
     reference: ReferenceConfig | None = None
     reference_bytes: bytes | None = None
     if reference_audio is not None:
@@ -119,6 +207,8 @@ async def tts_file(
         reference = ReferenceConfig(type="base64", data="")
     elif reference_preset_id:
         reference = ReferenceConfig(type="preset", preset_id=reference_preset_id)
+    elif reference_voice_id:
+        reference = ReferenceConfig(type="voice", voice_id=reference_voice_id)
 
     try:
         best_of_n = None
@@ -148,19 +238,26 @@ async def tts_file(
                 presence_penalty=presence_penalty,
                 frequency_penalty=frequency_penalty,
             ),
-            output=OutputConfig(format=output_format),
+            output=OutputConfig(format=output_format, stream=stream),
             best_of_n=best_of_n,
         )
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
     output_format = _resolve_output_format(request.output, default_format="wav")
-    return await _run_tts(request, output_format, reference_bytes=reference_bytes)
+    stream_output = _resolve_stream_output(request.output)
+    return await _run_tts(
+        request,
+        output_format,
+        reference_bytes=reference_bytes,
+        stream_output=stream_output,
+    )
 
 
 async def _run_tts(
     request: TTSRequest,
     output_format: str,
     reference_bytes: bytes | None = None,
+    stream_output: bool = False,
 ):
     config = get_config()
     llm_defaults = get_llm_defaults()
@@ -224,6 +321,32 @@ async def _run_tts(
             raise HTTPException(
                 status_code=500, detail=f"Failed to resolve LLM model: {exc}"
             ) from exc
+
+    if stream_output:
+        if output_format != "wav":
+            raise HTTPException(
+                status_code=400, detail="Streaming output requires output.format='wav'."
+            )
+        if best_of_n.enabled and best_of_n.n > 1:
+            raise HTTPException(
+                status_code=400, detail="Streaming output does not support best_of_n > 1."
+            )
+        return await _run_tts_streaming(
+            request=request,
+            normalized_text=normalized,
+            model=model,
+            temperature=temperature,
+            top_p=top_p,
+            max_tokens=max_tokens,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
+            messages=messages,
+            reference_bytes=reference_bytes,
+            codec_service=codec_service,
+            llm_client=llm_client,
+            config=config,
+        )
 
     t0 = time.perf_counter()
     try:
@@ -305,6 +428,18 @@ async def _run_tts(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+    elif request.reference.type == "voice":
+        voice_id = request.reference.voice_id
+        if not voice_id:
+            raise HTTPException(status_code=400, detail="reference.voice_id is required")
+        voice_path = _resolve_voice_path(voice_id, config.voices_dir)
+        try:
+            reference_waveform = load_reference_audio_path(str(voice_path), codec_service.sample_rate)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid voice reference audio") from exc
+        reference_waveform = _trim_reference(
+            reference_waveform, codec_service.sample_rate, config.max_reference_seconds
+        )
     else:
         raise HTTPException(status_code=400, detail="unsupported reference.type")
 
@@ -545,6 +680,39 @@ def _resolve_output_format(output: OutputConfig | None, default_format: str) -> 
     return default_format
 
 
+def _resolve_stream_output(output: OutputConfig | None) -> bool:
+    if output is None or output.stream is None:
+        return False
+    return output.stream
+
+
+def _sanitize_voice_id(voice_id: str) -> str:
+    normalized = voice_id.strip()
+    if not normalized:
+        raise HTTPException(status_code=400, detail="Invalid voice_id: empty value.")
+    if normalized in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid voice_id.")
+    if any(sep in normalized for sep in ("/", "\\", "\x00")):
+        raise HTTPException(status_code=400, detail="Invalid voice_id.")
+    return normalized
+
+
+def _resolve_voice_path(voice_id: str, voices_dir: Path) -> Path:
+    safe_voice_id = _sanitize_voice_id(voice_id)
+    base_dir = voices_dir.resolve()
+    path = (base_dir / f"{safe_voice_id}.wav").resolve()
+    try:
+        path.relative_to(base_dir)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid voice_id.") from exc
+    if not path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Voice '{safe_voice_id}' not found in {base_dir}.",
+        )
+    return path
+
+
 def _trim_reference(waveform: torch.Tensor, sample_rate: int, max_seconds: float) -> torch.Tensor:
     if max_seconds <= 0:
         return waveform
@@ -570,3 +738,198 @@ def _configure_torch(config):
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     uvicorn_logger.info("Enabled TF32 matmul/cudnn")
+
+
+def _build_streaming_wav_header(sample_rate: int, channels: int = 1, bits_per_sample: int = 16) -> bytes:
+    byte_rate = sample_rate * channels * bits_per_sample // 8
+    block_align = channels * bits_per_sample // 8
+    riff_size = 0xFFFFFFFF
+    data_size = 0xFFFFFFFF
+    return b"".join(
+        [
+            b"RIFF",
+            struct.pack("<I", riff_size),
+            b"WAVE",
+            b"fmt ",
+            struct.pack("<IHHIIHH", 16, 1, channels, sample_rate, byte_rate, block_align, bits_per_sample),
+            b"data",
+            struct.pack("<I", data_size),
+        ]
+    )
+
+
+def _pcm16_bytes_from_audio_range(
+    audio: torch.Tensor, start_sample: int, end_sample: int | None = None
+) -> tuple[bytes, int]:
+    audio = audio.flatten()
+    total_samples = int(audio.numel())
+    if end_sample is None:
+        end_sample = total_samples
+    end_sample = max(0, min(end_sample, total_samples))
+    if end_sample <= start_sample:
+        return b"", 0
+    delta = audio[start_sample:end_sample].detach().to(dtype=torch.float32, device="cpu")
+    if delta.numel() == 0:
+        return b"", 0
+    delta = torch.clamp(delta, -1.0, 1.0)
+    pcm = (delta * 32767.0).round().to(torch.int16).numpy()
+    return pcm.tobytes(), int(delta.numel())
+
+
+async def _iter_llm_speech_tokens(
+    llm_stream: AsyncIterator[str],
+) -> AsyncIterator[int]:
+    text_buffer = ""
+    async for chunk in llm_stream:
+        text_buffer += chunk
+        cursor = 0
+        for match in TOKEN_PATTERN.finditer(text_buffer):
+            if match.end() <= cursor:
+                continue
+            cursor = match.end()
+            yield int(match.group(1))
+        if cursor > 0:
+            text_buffer = text_buffer[cursor:]
+
+
+async def _run_tts_streaming(
+    request: TTSRequest,
+    normalized_text: str,
+    model: str,
+    temperature: float,
+    top_p: float,
+    max_tokens: int,
+    repetition_penalty: float,
+    presence_penalty: float,
+    frequency_penalty: float,
+    messages: list[dict[str, Any]],
+    reference_bytes: bytes | None,
+    codec_service: MioCodecService,
+    llm_client: LLMClient,
+    config,
+):
+    reference_waveform = None
+    global_embedding = None
+    if request.reference is None:
+        raise HTTPException(status_code=400, detail="reference is required")
+
+    if request.reference.type == "base64":
+        if reference_bytes is None:
+            if not request.reference.data:
+                raise HTTPException(status_code=400, detail="reference.data is required")
+            try:
+                payload = request.reference.data
+                if "base64," in payload:
+                    payload = payload.split("base64,", 1)[1]
+                max_bytes = config.max_reference_mb * 1024 * 1024
+                payload = _strip_base64_whitespace(payload)
+                estimated_size = _estimate_base64_decoded_size(payload)
+                if estimated_size > max_bytes:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"reference audio too large (max {config.max_reference_mb} MB)",
+                    )
+                reference_bytes = base64.b64decode(payload, validate=True)
+                if len(reference_bytes) > max_bytes:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"reference audio too large (max {config.max_reference_mb} MB)",
+                    )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="invalid base64 reference") from exc
+        try:
+            reference_waveform = load_reference_audio_bytes(reference_bytes, codec_service.sample_rate)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid reference audio") from exc
+        reference_waveform = _trim_reference(
+            reference_waveform, codec_service.sample_rate, config.max_reference_seconds
+        )
+    elif request.reference.type == "preset":
+        preset_id = request.reference.preset_id
+        if not preset_id:
+            raise HTTPException(status_code=400, detail="reference.preset_id is required")
+        try:
+            global_embedding = codec_service.load_preset_embedding(preset_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    elif request.reference.type == "voice":
+        voice_id = request.reference.voice_id
+        if not voice_id:
+            raise HTTPException(status_code=400, detail="reference.voice_id is required")
+        voice_path = _resolve_voice_path(voice_id, config.voices_dir)
+        try:
+            reference_waveform = load_reference_audio_path(str(voice_path), codec_service.sample_rate)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="invalid voice reference audio") from exc
+        reference_waveform = _trim_reference(
+            reference_waveform, codec_service.sample_rate, config.max_reference_seconds
+        )
+    else:
+        raise HTTPException(status_code=400, detail="unsupported reference.type")
+
+    decode_stride = 20
+    seam_holdback_sec = 0.20
+    sample_rate = codec_service.sample_rate
+
+    async def _audio_generator() -> AsyncIterator[bytes]:
+        token_count = 0
+        emitted_samples = 0
+        last_decoded_tokens = 0
+        tokens: list[int] = []
+        holdback_samples = max(0, int(sample_rate * seam_holdback_sec))
+        t0 = time.perf_counter()
+        yield _build_streaming_wav_header(sample_rate)
+        try:
+            llm_stream = llm_client.chat_stream(
+                messages=messages,
+                model=model,
+                temperature=temperature,
+                top_p=top_p,
+                max_tokens=max_tokens,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
+            )
+            async for token in _iter_llm_speech_tokens(llm_stream):
+                tokens.append(token)
+                token_count += 1
+                if (len(tokens) - last_decoded_tokens) < decode_stride:
+                    continue
+                audio = codec_service.synthesize(tokens, reference_waveform, global_embedding)
+                emittable_end = max(0, int(audio.numel()) - holdback_samples)
+                pcm_chunk, emitted = _pcm16_bytes_from_audio_range(
+                    audio, emitted_samples, emittable_end
+                )
+                if pcm_chunk:
+                    yield pcm_chunk
+                emitted_samples += emitted
+                last_decoded_tokens = len(tokens)
+
+            if tokens and len(tokens) != last_decoded_tokens:
+                audio = codec_service.synthesize(tokens, reference_waveform, global_embedding)
+                pcm_chunk, emitted = _pcm16_bytes_from_audio_range(audio, emitted_samples)
+                if pcm_chunk:
+                    yield pcm_chunk
+                emitted_samples += emitted
+
+            total_sec = time.perf_counter() - t0
+            audio_sec = float(emitted_samples) / float(sample_rate) if sample_rate > 0 else 0.0
+            rtf = total_sec / audio_sec if audio_sec > 0 else 0.0
+            logging.getLogger("uvicorn.error").info(
+                "TTS stream timings: total=%.3fs audio=%.3fs rtf=%.3f tokens=%d text_len=%d",
+                total_sec,
+                audio_sec,
+                rtf,
+                token_count,
+                len(normalized_text),
+            )
+        except Exception:
+            logger.exception("Streaming TTS failed")
+            raise
+
+    return StreamingResponse(_audio_generator(), media_type="audio/wav")
+
