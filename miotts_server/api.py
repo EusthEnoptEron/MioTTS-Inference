@@ -7,13 +7,13 @@ import logging
 import struct
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
@@ -92,15 +92,21 @@ async def list_presets() -> dict[str, Any]:
 
 
 @app.post("/v1/tts")
-async def tts_json(request: TTSRequest):
+async def tts_json(request: TTSRequest, client_request: Request):
     output_format = _resolve_output_format(request.output, default_format="base64")
     stream_output = _resolve_stream_output(request.output)
-    result = await _run_tts(request, output_format, stream_output=stream_output)
+    result = await _run_tts(
+        request,
+        output_format,
+        stream_output=stream_output,
+        client_request=client_request,
+    )
     return result
 
 
 @app.get("/v1/tts")
 async def tts_get(
+    client_request: Request,
     text: str = Query(...),
     reference_preset_id: str | None = Query(None),
     reference_voice_id: str | None = Query(None),
@@ -164,11 +170,17 @@ async def tts_get(
 
     resolved_format = _resolve_output_format(request.output, default_format="wav")
     stream_output = _resolve_stream_output(request.output)
-    return await _run_tts(request, resolved_format, stream_output=stream_output)
+    return await _run_tts(
+        request,
+        resolved_format,
+        stream_output=stream_output,
+        client_request=client_request,
+    )
 
 
 @app.post("/v1/tts/file")
 async def tts_file(
+    client_request: Request,
     text: str = Form(...),
     reference_audio: UploadFile | None = File(None),
     reference_preset_id: str | None = Form(None),
@@ -250,6 +262,7 @@ async def tts_file(
         output_format,
         reference_bytes=reference_bytes,
         stream_output=stream_output,
+        client_request=client_request,
     )
 
 
@@ -258,6 +271,7 @@ async def _run_tts(
     output_format: str,
     reference_bytes: bytes | None = None,
     stream_output: bool = False,
+    client_request: Request | None = None,
 ):
     config = get_config()
     llm_defaults = get_llm_defaults()
@@ -271,6 +285,7 @@ async def _run_tts(
             status_code=400,
             detail=f"text is too long (max {config.max_text_length} characters)",
         )
+    await _ensure_request_connected(client_request)
 
     detected_language = detect_language(request.text)
     if detected_language == "ja":
@@ -346,21 +361,25 @@ async def _run_tts(
             codec_service=codec_service,
             llm_client=llm_client,
             config=config,
+            client_request=client_request,
         )
 
     t0 = time.perf_counter()
     try:
-        llm_texts = await _fetch_llm_candidates(
-            llm_client=llm_client,
-            messages=messages,
-            model=model,
-            temperature=temperature,
-            top_p=top_p,
-            max_tokens=max_tokens,
-            repetition_penalty=repetition_penalty,
-            presence_penalty=presence_penalty,
-            frequency_penalty=frequency_penalty,
-            n=best_of_n.n if best_of_n.enabled else 1,
+        llm_texts = await _await_with_disconnect(
+            _fetch_llm_candidates(
+                llm_client=llm_client,
+                messages=messages,
+                model=model,
+                temperature=temperature,
+                top_p=top_p,
+                max_tokens=max_tokens,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=presence_penalty,
+                frequency_penalty=frequency_penalty,
+                n=best_of_n.n if best_of_n.enabled else 1,
+            ),
+            client_request,
         )
     except Exception as exc:
         logger.exception("LLM request failed")
@@ -449,6 +468,7 @@ async def _run_tts(
     if best_of_n.enabled and best_of_n.n > 1 and len(tokens_list) > 1:
         if asr_service is None:
             raise HTTPException(status_code=400, detail="ASR is not available on the server")
+        await _ensure_request_connected(client_request)
         try:
             audio_batch, audio_lengths = codec_service.synthesize_batch(
                 tokens_list,
@@ -473,12 +493,16 @@ async def _run_tts(
 
         rank_start = time.perf_counter()
         try:
-            best_idx, asr_sec = await score_candidates(
-                text=normalized,
-                candidates=candidates,
-                sample_rate=codec_service.sample_rate,
-                language=best_of_n.language,
-                asr_service=asr_service,
+            await _ensure_request_connected(client_request)
+            best_idx, asr_sec = await _await_with_disconnect(
+                score_candidates(
+                    text=normalized,
+                    candidates=candidates,
+                    sample_rate=codec_service.sample_rate,
+                    language=best_of_n.language,
+                    asr_service=asr_service,
+                ),
+                client_request,
             )
         except Exception as exc:
             logger.exception("Best-of-n scoring failed")
@@ -495,6 +519,7 @@ async def _run_tts(
         logger.debug("Best-of-n selected index=%d tokens=%d", best_idx, len(tokens))
     else:
         tokens = tokens_list[0]
+        await _ensure_request_connected(client_request)
         try:
             audio = codec_service.synthesize(tokens, reference_waveform, global_embedding)
         except Exception as exc:
@@ -686,6 +711,47 @@ def _resolve_stream_output(output: OutputConfig | None) -> bool:
     return output.stream
 
 
+async def _is_request_disconnected(client_request: Request | None) -> bool:
+    if client_request is None:
+        return False
+    try:
+        return await client_request.is_disconnected()
+    except RuntimeError:
+        return True
+
+
+async def _ensure_request_connected(client_request: Request | None) -> None:
+    if await _is_request_disconnected(client_request):
+        raise asyncio.CancelledError("Client disconnected.")
+
+
+async def _wait_for_disconnect(client_request: Request) -> None:
+    while True:
+        if await _is_request_disconnected(client_request):
+            return
+        await asyncio.sleep(0.1)
+
+
+async def _await_with_disconnect(awaitable, client_request: Request | None):
+    if client_request is None:
+        return await awaitable
+    op_task = asyncio.create_task(awaitable)
+    disconnect_task = asyncio.create_task(_wait_for_disconnect(client_request))
+    done, _ = await asyncio.wait(
+        {op_task, disconnect_task},
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    if disconnect_task in done:
+        op_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await op_task
+        raise asyncio.CancelledError("Client disconnected.")
+    disconnect_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await disconnect_task
+    return await op_task
+
+
 def _sanitize_voice_id(voice_id: str) -> str:
     normalized = voice_id.strip()
     if not normalized:
@@ -807,6 +873,7 @@ async def _run_tts_streaming(
     codec_service: MioCodecService,
     llm_client: LLMClient,
     config,
+    client_request: Request | None = None,
 ):
     reference_waveform = None
     global_embedding = None
@@ -895,10 +962,16 @@ async def _run_tts_streaming(
                 frequency_penalty=frequency_penalty,
             )
             async for token in _iter_llm_speech_tokens(llm_stream):
+                if await _is_request_disconnected(client_request):
+                    logger.info("Client disconnected; aborting streaming generation.")
+                    return
                 tokens.append(token)
                 token_count += 1
                 if (len(tokens) - last_decoded_tokens) < decode_stride:
                     continue
+                if await _is_request_disconnected(client_request):
+                    logger.info("Client disconnected; aborting streaming synthesis.")
+                    return
                 audio = codec_service.synthesize(tokens, reference_waveform, global_embedding)
                 emittable_end = max(0, int(audio.numel()) - holdback_samples)
                 pcm_chunk, emitted = _pcm16_bytes_from_audio_range(
@@ -910,6 +983,9 @@ async def _run_tts_streaming(
                 last_decoded_tokens = len(tokens)
 
             if tokens and len(tokens) != last_decoded_tokens:
+                if await _is_request_disconnected(client_request):
+                    logger.info("Client disconnected; skipping final streaming flush.")
+                    return
                 audio = codec_service.synthesize(tokens, reference_waveform, global_embedding)
                 pcm_chunk, emitted = _pcm16_bytes_from_audio_range(audio, emitted_samples)
                 if pcm_chunk:
